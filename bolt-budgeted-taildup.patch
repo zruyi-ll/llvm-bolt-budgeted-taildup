@@ -1,0 +1,683 @@
+diff --git a/bolt/include/bolt/Passes/TailDuplication.h b/bolt/include/bolt/Passes/TailDuplication.h
+index 4a7ec08..6262b37 100644
+--- a/bolt/include/bolt/Passes/TailDuplication.h
++++ b/bolt/include/bolt/Passes/TailDuplication.h
+@@ -45,6 +45,9 @@ namespace bolt {
+ 
+ /// Pass for duplicating blocks that would require a jump.
+ class TailDuplication : public BinaryFunctionPass {
++  static constexpr unsigned MaxBudgetBlocks = 4096;
++  static constexpr unsigned MaxBudgetCandidates = 64;
++
+   /// Record how many possible tail duplications there can be.
+   uint64_t ModifiedFunctions = 0;
+ 
+@@ -66,6 +69,11 @@ class TailDuplication : public BinaryFunctionPass {
+   /// Record the number of instructions deleted because of propagation
+   uint64_t DynamicInstructionDeletionCount = 0;
+ 
++  /// Statistics for the opt-in budgeted selection strategy.
++  uint64_t BudgetFunctions = 0;
++  uint64_t BudgetCandidates = 0;
++  uint64_t BudgetSkippedLargeFunctions = 0;
++
+   /// Sets Regs with the caller saved registers
+   void getCallerSavedRegs(const MCInst &Inst, BitVector &Regs,
+                           BinaryContext &BC) const;
+@@ -115,6 +123,17 @@ class TailDuplication : public BinaryFunctionPass {
+   bool cacheScoreImproved(const MCCodeEmitter *Emitter, BinaryFunction &BF,
+                           BinaryBasicBlock *Pred, BinaryBasicBlock *Tail) const;
+ 
++  /// Return the marginal cache score, preserving the existing cache model.
++  double cacheScoreDelta(const MCCodeEmitter *Emitter, BinaryFunction &BF,
++                         BinaryBasicBlock *Pred, BinaryBasicBlock *Tail) const;
++
++  /// Conservatively validate a single-return-tail candidate.
++  bool isBudgetCandidate(BinaryBasicBlock &Pred, BinaryBasicBlock &Tail) const;
++
++  /// Select candidates by marginal benefit per copied byte under a fixed
++  /// budget.
++  void runOnBudgetedFunction(BinaryFunction &Function);
++
+   /// A moderate strategy for tail duplication.
+   /// Returns a vector of BinaryBasicBlock to copy after BB. If it's empty,
+   /// nothing should be duplicated.
+@@ -138,7 +157,8 @@ public:
+     TD_NONE = 0,
+     TD_AGGRESSIVE,
+     TD_MODERATE,
+-    TD_CACHE
++    TD_CACHE,
++    TD_BUDGETED
+   };
+ 
+   explicit TailDuplication() : BinaryFunctionPass(false) {}
+diff --git a/bolt/lib/Passes/TailDuplication.cpp b/bolt/lib/Passes/TailDuplication.cpp
+index c8c9298..d5338ce 100644
+--- a/bolt/lib/Passes/TailDuplication.cpp
++++ b/bolt/lib/Passes/TailDuplication.cpp
+@@ -14,6 +14,7 @@
+ #include "llvm/ADT/DenseMap.h"
+ #include "llvm/MC/MCRegisterInfo.h"
+ 
++#include <cmath>
+ #include <numeric>
+ #include <queue>
+ 
+@@ -37,9 +38,51 @@ static cl::opt<bolt::TailDuplication::DuplicationMode> TailDuplicationMode(
+                clEnumValN(bolt::TailDuplication::TD_MODERATE, "moderate",
+                           "moderate strategy"),
+                clEnumValN(bolt::TailDuplication::TD_CACHE, "cache",
+-                          "cache-aware duplication strategy")),
++                          "cache-aware duplication strategy"),
++               clEnumValN(bolt::TailDuplication::TD_BUDGETED, "budgeted",
++                          "benefit-driven duplication under a per-function "
++                          "copied-byte budget (X86 only)")),
+     cl::Hidden, cl::cat(BoltOptCategory));
+ 
++enum class TailDuplicationBudgetOrder { Benefit, Layout, StaticBenefit };
++
++static cl::opt<unsigned> TailDuplicationBudgetPercent(
++    "tail-duplication-budget-percent",
++    cl::desc("maximum copied bytes as a percentage of the original hot "
++             "function size (budgeted mode only, 0-100)"),
++    cl::init(5), cl::cat(BoltOptCategory));
++
++static cl::opt<unsigned> TailDuplicationBudgetBytes(
++    "tail-duplication-budget-bytes",
++    cl::desc("absolute per-function limit on copied instruction bytes "
++             "(budgeted mode only)"),
++    cl::init(256), cl::cat(BoltOptCategory));
++
++static cl::opt<double> TailDuplicationMinCandidateCoverage(
++    "tail-duplication-min-candidate-coverage",
++    cl::desc("minimum candidate edge executions as a percentage of all "
++             "profiled block executions; otherwise skip budgeted duplication "
++             "(0 disables the opportunity guard)"),
++    cl::init(1.0), cl::cat(BoltOptCategory));
++
++static cl::opt<TailDuplicationBudgetOrder> TailDuplicationBudgetSelection(
++    "tail-duplication-budget-order",
++    cl::desc("candidate selection strategy (budgeted mode only)"),
++    cl::init(TailDuplicationBudgetOrder::Benefit),
++    cl::values(
++        clEnumValN(TailDuplicationBudgetOrder::Benefit, "benefit",
++                   "recompute marginal benefit per byte after each copy"),
++        clEnumValN(TailDuplicationBudgetOrder::Layout, "layout",
++                   "use layout order (experimental ablation)"),
++        clEnumValN(TailDuplicationBudgetOrder::StaticBenefit, "static-benefit",
++                   "use initial benefit per byte (experimental ablation)")),
++    cl::Hidden, cl::cat(BoltOptCategory));
++
++static cl::opt<bool> TailDuplicationReportCandidates(
++    "tail-duplication-report-candidates",
++    cl::desc("report candidate coverage and budget for each eligible function"),
++    cl::init(false), cl::Hidden, cl::cat(BoltOptCategory));
++
+ static cl::opt<unsigned>
+     TailDuplicationMinimumOffset("tail-duplication-minimum-offset",
+                                  cl::desc("minimum offset needed between block "
+@@ -414,6 +457,13 @@ bool TailDuplication::cacheScoreImproved(const MCCodeEmitter *Emitter,
+                                          BinaryFunction &BF,
+                                          BinaryBasicBlock *Pred,
+                                          BinaryBasicBlock *Tail) const {
++  return cacheScoreDelta(Emitter, BF, Pred, Tail) > 0;
++}
++
++double TailDuplication::cacheScoreDelta(const MCCodeEmitter *Emitter,
++                                        BinaryFunction &BF,
++                                        BinaryBasicBlock *Pred,
++                                        BinaryBasicBlock *Tail) const {
+   // Collect (estimated) basic block sizes
+   DenseMap<const BinaryBasicBlock *, uint64_t> BBSize;
+   for (const BinaryBasicBlock &BB : BF) {
+@@ -470,7 +520,151 @@ bool TailDuplication::cacheScoreImproved(const MCCodeEmitter *Emitter,
+     }
+   }
+ 
+-  return NewScore > CurScore;
++  return NewScore - CurScore;
++}
++
++bool TailDuplication::isBudgetCandidate(BinaryBasicBlock &Pred,
++                                        BinaryBasicBlock &Tail) const {
++  BinaryFunction &BF = *Pred.getFunction();
++  const BinaryContext &BC = BF.getBinaryContext();
++  if (Pred.succ_size() != 1 || Pred.getSuccessor() != &Tail ||
++      !shouldDuplicate(&Pred, &Tail) || Pred.isCold() || Tail.isCold() ||
++      Pred.getFragmentNum() != Tail.getFragmentNum() || Tail.isEntryPoint() ||
++      Tail.isLandingPad() || !Pred.hasProfile() || !Tail.hasProfile())
++    return false;
++
++  const uint64_t Count = Pred.getExecutionCount();
++  const auto &BI = Pred.getBranchInfo(Tail);
++  if (!Count || BI.Count != Count || Count > Tail.getExecutionCount())
++    return false;
++
++  const MCInst *Last = Tail.getLastNonPseudoInstr();
++  if (!Last || !BC.MIB->isReturn(*Last))
++    return false;
++
++  // Do not clone instruction labels or local symbol expressions verbatim.
++  // Standard epilogue CFI is handled by insertBasicBlocks/updateCFIState.
++  for (const MCInst &Inst : Tail) {
++    if (BC.MIB->getInstLabel(Inst) || BC.MIB->isInvoke(Inst) ||
++        (BC.MIB->isPseudo(Inst) && !BC.MIB->isCFI(Inst)))
++      return false;
++    for (unsigned I = 0, E = MCPlus::getNumPrimeOperands(Inst); I != E; ++I)
++      if (Inst.getOperand(I).isExpr())
++        return false;
++  }
++  if (BF.hasCFI() && Pred.getCFIStateAtExit() != Tail.getCFIState())
++    return false;
++  return true;
++}
++
++void TailDuplication::runOnBudgetedFunction(BinaryFunction &Function) {
++  for (BinaryBasicBlock &BB : Function)
++    AllDynamicCount += BB.getKnownExecutionCount();
++
++  if (!Function.hasValidProfile() || !Function.isSimple() ||
++      Function.isIgnored() || Function.hasEHRanges())
++    return;
++
++  // Bound the deliberately simple full re-scoring implementation. Decide
++  // whether to skip before changing the function, so fallback is a no-op.
++  if (Function.getLayout().block_size() > MaxBudgetBlocks) {
++    ++BudgetSkippedLargeFunctions;
++    return;
++  }
++  for (BinaryBasicBlock &BB : Function)
++    for (const auto &BI : BB.branch_info())
++      if (BI.Count == BinaryBasicBlock::COUNT_NO_PROFILE)
++        return;
++
++  auto Emitter = Function.getBinaryContext().createIndependentMCCodeEmitter();
++  Function.getLayout().updateLayoutIndices();
++  struct Candidate {
++    BinaryBasicBlock *Pred;
++    BinaryBasicBlock *Tail;
++    uint64_t Cost;
++    double InitialGain;
++    bool Used = false;
++  };
++  std::vector<Candidate> Candidates;
++  uint64_t HotSize = 0;
++  for (BinaryBasicBlock *BB : Function.getLayout().blocks()) {
++    if (!BB->isCold())
++      HotSize += BB->estimateSize(Emitter.MCE.get());
++    if (BB->succ_size() != 1)
++      continue;
++    BinaryBasicBlock *Tail = BB->getSuccessor();
++    if (!isBudgetCandidate(*BB, *Tail))
++      continue;
++    const uint64_t Cost = Tail->estimateSize(Emitter.MCE.get());
++    if (!Cost || Cost > opts::TailDuplicationMaximumDuplication)
++      continue;
++    Candidates.push_back({BB, Tail, Cost, 0.0});
++    if (Candidates.size() > MaxBudgetCandidates) {
++      ++BudgetSkippedLargeFunctions;
++      return;
++    }
++  }
++  ++BudgetFunctions;
++  BudgetCandidates += Candidates.size();
++  // Avoid overflow when computing floor(HotSize * Percent / 100).
++  const uint64_t Percent = opts::TailDuplicationBudgetPercent;
++  const uint64_t Budget = std::min<uint64_t>(
++      (HotSize / 100) * Percent + ((HotSize % 100) * Percent) / 100,
++      opts::TailDuplicationBudgetBytes);
++  const BinaryContext &BC = Function.getBinaryContext();
++  if (opts::TailDuplicationReportCandidates)
++    BC.outs() << "BOLT-INFO: taildup-candidates function="
++              << Function.getPrintName()
++              << " blocks=" << Function.getLayout().block_size()
++              << " hot-bytes=" << HotSize << " candidates=" << Candidates.size()
++              << " budget=" << Budget << '\n';
++  if (!Budget || Candidates.empty())
++    return;
++
++  const auto Order = opts::TailDuplicationBudgetSelection.getValue();
++  if (Order == opts::TailDuplicationBudgetOrder::StaticBenefit)
++    for (Candidate &C : Candidates)
++      C.InitialGain =
++          cacheScoreDelta(Emitter.MCE.get(), Function, C.Pred, C.Tail);
++
++  uint64_t Remaining = Budget;
++  bool Modified = false;
++  while (Remaining) {
++    Candidate *Best = nullptr;
++    double BestDensity = 0.0;
++    for (Candidate &C : Candidates) {
++      if (C.Used || C.Cost > Remaining || !isBudgetCandidate(*C.Pred, *C.Tail))
++        continue;
++      const double Gain =
++          Order == opts::TailDuplicationBudgetOrder::StaticBenefit
++              ? C.InitialGain
++              : cacheScoreDelta(Emitter.MCE.get(), Function, C.Pred, C.Tail);
++      if (!std::isfinite(Gain) || Gain <= 0.0)
++        continue;
++      const double Density = Gain / C.Cost;
++      // Stable layout order breaks ties, making selection reproducible.
++      if (!Best || Density > BestDensity) {
++        Best = &C;
++        BestDensity = Density;
++      }
++      if (Order == opts::TailDuplicationBudgetOrder::Layout)
++        break;
++    }
++    if (!Best)
++      break;
++    const uint64_t Count = Best->Pred->getExecutionCount();
++    auto Copies = duplicateBlocks(*Best->Pred, {Best->Tail});
++    assert(Copies.size() == 1 && "expected one return-tail copy");
++    Best->Used = true;
++    Remaining -= Best->Cost;
++    ++DuplicatedBlockCount;
++    DuplicatedByteCount += Best->Cost;
++    DuplicationsDynamicCount += Count;
++    Modified = true;
++    Function.getLayout().updateLayoutIndices();
++  }
++  if (Modified)
++    ++ModifiedFunctions;
+ }
+ 
+ std::vector<BinaryBasicBlock *>
+@@ -522,8 +716,9 @@ std::vector<BinaryBasicBlock *> TailDuplication::duplicateBlocks(
+           : (double)BB.getExecutionCount() /
+                 BB.getSuccessor()->getExecutionCount();
+ 
+-  // Use the last branch info when adding a successor to LastBB
+-  BinaryBasicBlock::BinaryBranchInfo &LastBI =
++  // Snapshot the profile before removing the original successor edge.
++  // Use the last branch info when adding a successor to LastBB.
++  BinaryBasicBlock::BinaryBranchInfo LastBI =
+       BB.getBranchInfo(*(BB.getSuccessor()));
+ 
+   BinaryBasicBlock *LastOriginalBB = &BB;
+@@ -575,6 +770,10 @@ std::vector<BinaryBasicBlock *> TailDuplication::duplicateBlocks(
+ }
+ 
+ void TailDuplication::runOnFunction(BinaryFunction &Function) {
++  if (opts::TailDuplicationMode == TailDuplication::TD_BUDGETED) {
++    runOnBudgetedFunction(Function);
++    return;
++  }
+   // Create a separate MCCodeEmitter to allow lock-free execution
+   BinaryContext::IndependentCodeEmitter Emitter;
+   if (!opts::NoThreads) {
+@@ -643,7 +842,84 @@ Error TailDuplication::runOnFunctions(BinaryContext &BC) {
+   if (opts::TailDuplicationMode == TailDuplication::TD_NONE)
+     return Error::success();
+ 
++  bool SkipBudgeted = false;
++  if (opts::TailDuplicationMode == TailDuplication::TD_BUDGETED) {
++    if (opts::TailDuplicationBudgetPercent > 100) {
++      BC.errs()
++          << "BOLT-ERROR: tail-duplication-budget-percent must be <= 100\n";
++      exit(1);
++    }
++    if (!std::isfinite(opts::TailDuplicationMinCandidateCoverage) ||
++        opts::TailDuplicationMinCandidateCoverage < 0.0 ||
++        opts::TailDuplicationMinCandidateCoverage > 100.0) {
++      BC.errs() << "BOLT-ERROR: tail-duplication-min-candidate-coverage must "
++                   "be finite and in [0, 100]\n";
++      exit(1);
++    }
++    if (opts::TailDuplicationConstCopyPropagation) {
++      BC.errs() << "BOLT-ERROR: budgeted tail duplication does not support "
++                   "constant/copy propagation\n";
++      exit(1);
++    }
++    if (!BC.isX86()) {
++      BC.outs() << "BOLT-WARNING: budgeted tail duplication requires X86; "
++                   "skipping\n";
++      return Error::success();
++    }
++
++    // A local layout score does not capture effects on other functions. Avoid
++    // moving code when legal candidates cover only a negligible part of the
++    // training execution. This is a conservative applicability heuristic, not
++    // a prediction of speedup or a guarantee under profile distribution shift.
++    long double TotalCount = 0.0;
++    long double CandidateCount = 0.0;
++    auto Emitter = BC.createIndependentMCCodeEmitter();
++    for (auto &It : BC.getBinaryFunctions()) {
++      BinaryFunction &Function = It.second;
++      if (!shouldOptimize(Function))
++        continue;
++      for (BinaryBasicBlock &BB : Function)
++        TotalCount += BB.getKnownExecutionCount();
++      if (!Function.hasValidProfile() || !Function.isSimple() ||
++          Function.isIgnored() || Function.hasEHRanges() ||
++          Function.getLayout().block_size() > MaxBudgetBlocks)
++        continue;
++      bool MissingEdgeCount = false;
++      for (BinaryBasicBlock &BB : Function)
++        for (const auto &BI : BB.branch_info())
++          MissingEdgeCount |= BI.Count == BinaryBasicBlock::COUNT_NO_PROFILE;
++      if (MissingEdgeCount)
++        continue;
++      Function.getLayout().updateLayoutIndices();
++      unsigned NumCandidates = 0;
++      long double FunctionCandidateCount = 0.0;
++      for (BinaryBasicBlock &BB : Function) {
++        if (BB.succ_size() != 1)
++          continue;
++        BinaryBasicBlock *Tail = BB.getSuccessor();
++        if (!isBudgetCandidate(BB, *Tail))
++          continue;
++        const uint64_t Size = Tail->estimateSize(Emitter.MCE.get());
++        if (!Size || Size > opts::TailDuplicationMaximumDuplication)
++          continue;
++        ++NumCandidates;
++        FunctionCandidateCount += BB.getExecutionCount();
++      }
++      if (NumCandidates <= MaxBudgetCandidates)
++        CandidateCount += FunctionCandidateCount;
++    }
++    const double Coverage =
++        TotalCount > 0.0 ? 100.0 * CandidateCount / TotalCount : 0.0;
++    SkipBudgeted = Coverage < opts::TailDuplicationMinCandidateCoverage;
++    BC.outs() << "BOLT-INFO: budgeted tail duplication candidate coverage "
++              << format("%.6f%%", Coverage) << "; minimum "
++              << opts::TailDuplicationMinCandidateCoverage
++              << "%: " << (SkipBudgeted ? "skip" : "apply") << '\n';
++  }
++
+   for (auto &It : BC.getBinaryFunctions()) {
++    if (SkipBudgeted)
++      break;
+     BinaryFunction &Function = It.second;
+     if (!shouldOptimize(Function))
+       continue;
+@@ -658,9 +934,18 @@ Error TailDuplication::runOnFunctions(BinaryContext &BC) {
+                 DuplicatedBlockCount, DuplicatedByteCount)
+       << format(" %zu dynamic executions (%.2f%% of all block executions)",
+                 DuplicationsDynamicCount,
+-                100.0 * DuplicationsDynamicCount / AllDynamicCount)
++                AllDynamicCount
++                    ? 100.0 * DuplicationsDynamicCount / AllDynamicCount
++                    : 0.0)
+       << "\n";
+ 
++  if (opts::TailDuplicationMode == TailDuplication::TD_BUDGETED)
++    BC.outs() << "BOLT-INFO: budgeted tail duplication analyzed "
++              << BudgetFunctions << " functions; " << BudgetCandidates
++              << " candidates; " << BudgetSkippedLargeFunctions
++              << " functions skipped by work "
++                 "limits\n";
++
+   if (opts::TailDuplicationConstCopyPropagation) {
+     BC.outs() << "BOLT-INFO: tail duplication "
+               << format(
+diff --git a/bolt/test/X86/tail-duplication-budget-cfi.s b/bolt/test/X86/tail-duplication-budget-cfi.s
+new file mode 100644
+index 0000000..aca2d29
+--- /dev/null
++++ b/bolt/test/X86/tail-duplication-budget-cfi.s
+@@ -0,0 +1,58 @@
++# REQUIRES: system-linux
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: llvm-objcopy --strip-unneeded %t.o %t.clean.o
++# RUN: %clang %t.clean.o -o %t.exe -no-pie -Wl,-q
++# RUN: llvm-bolt %t.exe --data %t.fdata --reorder-blocks=none \
++# RUN:   --tail-duplication=budgeted --tail-duplication-budget-percent=100 \
++# RUN:   --tail-duplication-budget-bytes=6 -o %t.out \
++# RUN:   | FileCheck %s
++# RUN: %python -c "import subprocess; assert subprocess.call(['%t.exe']) == 9; assert subprocess.call(['%t.out']) == 9; assert subprocess.call(['%t.exe', 'x']) == 13; assert subprocess.call(['%t.out', 'x']) == 13"
++# CHECK: duplicated 1 blocks (6 bytes) responsible for 900 dynamic executions
++
++# FDATA: 1 main #.BB_entry_br# 1 main #.BB_high# 0 900
++# FDATA: 1 main #.BB_entry_br# 1 main #.BB_dispatch# 0 100
++# FDATA: 1 main #.BB_dispatch_br# 1 main #.BB_exit_block# 0 0
++# FDATA: 1 main #.BB_dispatch_br# 1 main #.BB_low# 0 100
++# FDATA: 1 main #.BB_low_br# 1 main #.BB_tail# 0 100
++# FDATA: 1 main #.BB_high_br# 1 main #.BB_tail# 0 900
++# FDATA: 1 main #.BB_exit_br# 1 main #.BB_tail# 0 0
++
++  .text
++  .globl main
++  .type main,@function
++main:
++  .cfi_startproc
++  pushq %rbp
++  .cfi_def_cfa_offset 16
++  .cfi_offset %rbp,-16
++  cmpl $1,%edi
++.BB_entry_br:
++  jne .BB_high
++.BB_dispatch:
++  movl $1,%esi
++  testl %esi,%esi
++.BB_dispatch_br:
++  je .BB_exit_block
++.BB_low:
++  movl $7,%eax
++.BB_low_br:
++  jmp .BB_tail
++.BB_high:
++  movl $11,%eax
++.BB_high_br:
++  jmp .BB_tail
++.BB_exit_block:
++  xorl %eax,%eax
++.BB_exit_br:
++  jmp .BB_tail
++.BB_tail:
++  incl %eax
++  incl %eax
++  popq %rbp
++  .cfi_def_cfa_offset 8
++  retq
++  call exit
++  .cfi_endproc
++  .size main,.-main
++  .section .note.GNU-stack,"",@progbits
+diff --git a/bolt/test/X86/tail-duplication-budget-unwind.test b/bolt/test/X86/tail-duplication-budget-unwind.test
+new file mode 100644
+index 0000000..61537f0
+--- /dev/null
++++ b/bolt/test/X86/tail-duplication-budget-unwind.test
+@@ -0,0 +1,92 @@
++# REQUIRES: system-linux
++# RUN: split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %t/tail.s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: llvm-objcopy --strip-unneeded %t.o %t.clean.o
++# RUN: %clang -O2 -fno-omit-frame-pointer -no-pie %t/caller.c %t.clean.o \
++# RUN:   -Wl,-q -lgcc_s -o %t.exe
++# RUN: %t.exe
++# RUN: llvm-bolt %t.exe --data %t.fdata --reorder-blocks=none \
++# RUN:   --tail-duplication=budgeted --tail-duplication-budget-percent=100 \
++# RUN:   --tail-duplication-budget-bytes=4 -o %t.out | FileCheck %s
++# RUN: %t.out
++# CHECK: duplicated 1 blocks (4 bytes) responsible for 900 dynamic executions
++
++# FDATA: 1 run_tail #.BB_entry_br# 1 run_tail #.BB_low# 0 100
++# FDATA: 1 run_tail #.BB_entry_br# 1 run_tail #.BB_dispatch# 0 900
++# FDATA: 1 run_tail #.BB_dispatch_br# 1 run_tail #.BB_exit# 0 0
++# FDATA: 1 run_tail #.BB_dispatch_br# 1 run_tail #.BB_high# 0 900
++# FDATA: 1 run_tail #.BB_low_br# 1 run_tail #.BB_tail# 0 100
++# FDATA: 1 run_tail #.BB_high_br# 1 run_tail #.BB_tail# 0 900
++# FDATA: 1 run_tail #.BB_exit_br# 1 run_tail #.BB_tail# 0 0
++
++#--- caller.c
++#include <stdint.h>
++#include <unwind.h>
++extern char expected_return[];
++extern int call_wrapper(int, int (*)(void));
++static _Unwind_Reason_Code visit(struct _Unwind_Context *context, void *data) {
++  if ((uintptr_t)_Unwind_GetIP(context) == (uintptr_t)expected_return)
++    ++*(int *)data;
++  return _URC_NO_REASON;
++}
++static int callback(void) {
++  int seen = 0;
++  _Unwind_Backtrace(visit, &seen);
++  return seen != 1;
++}
++int main(void) {
++  return call_wrapper(0, callback) | call_wrapper(1, callback);
++}
++
++#--- tail.s
++  .text
++  .globl run_tail
++  .type run_tail,@function
++run_tail:
++  .cfi_startproc
++  pushq %rbp
++  .cfi_def_cfa_offset 16
++  .cfi_offset %rbp,-16
++  testl %edi,%edi
++.BB_entry_br:
++  je .BB_low
++.BB_dispatch:
++  cmpl $1,%edi
++.BB_dispatch_br:
++  jne .BB_exit
++  jmp .BB_high
++.BB_low:
++  xorl %eax,%eax
++.BB_low_br:
++  jmp .BB_tail
++.BB_high:
++  movl $1,%eax
++.BB_high_br:
++  jmp .BB_tail
++.BB_exit:
++  xorl %eax,%eax
++.BB_exit_br:
++  jmp .BB_tail
++.BB_tail:
++  callq *%rsi
++  popq %rbp
++  .cfi_def_cfa_offset 8
++  retq
++  .cfi_endproc
++  .size run_tail,.-run_tail
++  .globl call_wrapper
++  .type call_wrapper,@function
++call_wrapper:
++  .cfi_startproc
++  subq $8,%rsp
++  .cfi_def_cfa_offset 16
++  callq run_tail
++  .globl expected_return
++expected_return:
++  addq $8,%rsp
++  .cfi_def_cfa_offset 8
++  retq
++  .cfi_endproc
++  .size call_wrapper,.-call_wrapper
++  .section .note.GNU-stack,"",@progbits
+diff --git a/bolt/test/X86/tail-duplication-budget.s b/bolt/test/X86/tail-duplication-budget.s
+new file mode 100644
+index 0000000..083d07c
+--- /dev/null
++++ b/bolt/test/X86/tail-duplication-budget.s
+@@ -0,0 +1,101 @@
++# REQUIRES: system-linux
++# RUN: llvm-mc -filetype=obj -triple x86_64-unknown-linux %s -o %t.o
++# RUN: link_fdata %s %t.o %t.fdata
++# RUN: llvm-objcopy --strip-unneeded %t.o %t.clean.o
++# RUN: %clang %cflags %t.clean.o -o %t.exe -Wl,-q
++# RUN: llvm-bolt %t.exe --data %t.fdata --reorder-blocks=none \
++# RUN:   --tail-duplication=budgeted --tail-duplication-budget-percent=100 \
++# RUN:   --tail-duplication-budget-bytes=13 -o %t.benefit \
++# RUN:   | FileCheck %s --check-prefix=BENEFIT
++# RUN: llvm-bolt %t.exe --data %t.fdata --reorder-blocks=none \
++# RUN:   --tail-duplication=budgeted --tail-duplication-budget-percent=100 \
++# RUN:   --tail-duplication-budget-bytes=13 --tail-duplication-budget-order=layout \
++# RUN:   -o %t.layout | FileCheck %s --check-prefix=LAYOUT
++# RUN: llvm-bolt %t.exe --data %t.fdata --reorder-blocks=none \
++# RUN:   --tail-duplication=budgeted --tail-duplication-budget-percent=100 \
++# RUN:   --tail-duplication-budget-bytes=26 -o %t.both \
++# RUN:   | FileCheck %s --check-prefix=BOTH
++# RUN: llvm-bolt %t.exe --data %t.fdata --reorder-blocks=none \
++# RUN:   --tail-duplication=budgeted --tail-duplication-budget-percent=100 \
++# RUN:   --tail-duplication-budget-bytes=12 -o %t.small \
++# RUN:   | FileCheck %s --check-prefix=ZERO
++# RUN: llvm-bolt %t.exe --data %t.fdata --reorder-blocks=none \
++# RUN:   --tail-duplication=budgeted --tail-duplication-budget-percent=100 \
++# RUN:   --tail-duplication-min-candidate-coverage=100 -o %t.guard \
++# RUN:   | FileCheck %s --check-prefix=GUARD
++# RUN: llvm-bolt %t.exe --data %t.fdata --reorder-blocks=none \
++# RUN:   --tail-duplication=budgeted --tail-duplication-budget-percent=0 \
++# RUN:   --tail-duplication-report-candidates -o %t.zero \
++# RUN:   | FileCheck %s --check-prefixes=ZERO,REPORT
++# RUN: llvm-bolt %t.exe --reorder-blocks=none --tail-duplication=budgeted \
++# RUN:   -o %t.no-profile | FileCheck %s --check-prefix=ZERO
++# RUN: not llvm-bolt %t.exe --data %t.fdata --tail-duplication=budgeted \
++# RUN:   --tail-duplication-budget-percent=101 -o %t.invalid 2>&1 \
++# RUN:   | FileCheck %s --check-prefix=INVALID
++# RUN: not llvm-bolt %t.exe --data %t.fdata --tail-duplication=budgeted \
++# RUN:   --tail-duplication-const-copy-propagation -o %t.propagation 2>&1 \
++# RUN:   | FileCheck %s --check-prefix=PROPAGATION
++
++## The low-frequency source precedes the hot source in the layout. A 13-byte
++## budget can copy only one tail. Selection by benefit must pick the hot source.
++# BENEFIT: duplicated 1 blocks (13 bytes) responsible for 1000 dynamic executions
++# LAYOUT: duplicated 1 blocks (13 bytes) responsible for 100 dynamic executions
++# BOTH: duplicated 2 blocks (26 bytes) responsible for 1100 dynamic executions
++# REPORT: taildup-candidates function=main {{.*}} candidates=2 budget=0
++# ZERO: duplicated 0 blocks (0 bytes) responsible for 0 dynamic executions
++# INVALID: tail-duplication-budget-percent must be <= 100
++# GUARD: candidate coverage {{.*}}: skip
++# GUARD: duplicated 0 blocks (0 bytes) responsible for 0 dynamic executions
++# PROPAGATION: budgeted tail duplication does not support constant/copy propagation
++
++# FDATA: 1 main #.BB_entry_br# 1 main #.BB_low# 0 100
++# FDATA: 1 main #.BB_entry_br# 1 main #.BB_dispatch# 0 1000
++# FDATA: 1 main #.BB_dispatch_br# 1 main #.BB_exit_block# 0 0
++# FDATA: 1 main #.BB_dispatch_br# 1 main #.BB_filler# 0 1000
++# FDATA: 1 main #.BB_filler_br# 1 main #.BB_high# 0 1000
++# FDATA: 1 main #.BB_filler_br# 1 main #.BB_low# 0 0
++# FDATA: 1 main #.BB_low_br# 1 main #.BB_tail# 0 100
++# FDATA: 1 main #.BB_high_br# 1 main #.BB_tail# 0 1000
++
++  .text
++  .globl main
++  .type main,@function
++main:
++  testl %edi,%edi
++.BB_entry_br:
++  je .BB_low
++.BB_dispatch:
++  testl %esi,%esi
++.BB_dispatch_br:
++  je .BB_exit_block
++.BB_filler:
++  .rept 20
++  incl %eax
++  .endr
++  testl %edi,%edi
++.BB_filler_br:
++  jne .BB_high
++.BB_low:
++  movl $1,%eax
++.BB_low_br:
++  jmp .BB_tail
++.BB_high:
++  movl $2,%eax
++.BB_high_br:
++  jmp .BB_tail
++.BB_exit_block:
++  .rept 80
++  incq %rax
++  .endr
++  xorl %eax,%eax
++  retq
++.BB_tail:
++  incq %rax
++  incq %rax
++  incq %rax
++  incq %rax
++  retq
++  # Keep a text relocation so BOLT can emit a relocated function.
++  call exit
++  .size main,.-main
++  .section .note.GNU-stack,"",@progbits
